@@ -1,0 +1,49 @@
+services:
+  console:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+      - "5060:5060/udp"
+    environment:
+      SIP_BIND_HOST: 0.0.0.0
+      SIP_BIND_PORT: "5060"
+      # Address the phone sees in Via/Contact; override for a real handset.
+      # Must be reachable *from the phone container*; a real handset on the LAN
+      # would use the host LAN IP instead.
+      SIP_ADVERTISE_HOST: ${SIP_ADVERTISE_HOST:-console}
+      PHONE_SIP_HOST: phone
+      PHONE_SIP_PORT: "5060"
+      PHONE_HTTP_URL: http://phone:8080
+    depends_on:
+      phone:
+        condition: service_healthy
+
+  phone:
+    build:
+      context: .
+      dockerfile: docker/phone.Dockerfile
+    ports:
+      - "8080:8080"
+      - "5061:5060/udp"
+    environment:
+      PHONE_SIP_HOST: 0.0.0.0
+      PHONE_SIP_PORT: "5060"
+      PHONE_CONTACT_HOST: ${PHONE_CONTACT_HOST:-phone}
+      # Demo defaults: ring after 0.2 s, answer after 1.0 s, retransmit 200 twice.
+      # scripts/demo.py overrides these via POST /scenario at run time.
+      PHONE_PROVISIONAL_DELAY: "0.2"
+      PHONE_FINAL_DELAY: "1.0"
+      PHONE_FINAL_STATUS: "200"
+      PHONE_RETRANSMIT_200: "2"
+      PHONE_RETRANSMIT_INTERVAL: "0.3"
+      PHONE_ANSWER_AFTER_CANCEL: "0"
+      # Delay before the 487 that terminates a CANCELed INVITE.
+      PHONE_CANCEL_FINAL_DELAY: "0.5"
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/health')"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
