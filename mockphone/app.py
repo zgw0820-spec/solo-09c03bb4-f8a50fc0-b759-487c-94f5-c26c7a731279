@@ -21,6 +21,21 @@ class ScenarioRequest(BaseModel):
     final_after_cancel_delay: float | None = None
     cancel_response_status: int | None = None
     bye_response_status: int | None = None
+    dtmf_response_status: int | None = None
+    dtmf_response_delay: float | None = None
+    dtmf_response_retransmit: int | None = None
+    dtmf_response_retransmit_interval: float | None = None
+    dtmf_reject_after: int | None = None
+    dtmf_reject_status: int | None = None
+    dtmf_drop_info: bool | None = None
+
+
+# Fields that can be set explicitly to null to switch a limit off.
+NULLABLE_SCENARIO_FIELDS = {"dtmf_reject_after"}
+
+
+class PeerByeRequest(BaseModel):
+    call_no: int
 
 
 def config_from_env() -> PhoneConfig:
@@ -36,6 +51,16 @@ def config_from_env() -> PhoneConfig:
             os.environ.get("PHONE_CANCEL_FINAL_DELAY", "0.4")),
         cancel_response_status=int(os.environ.get("PHONE_CANCEL_STATUS", "200")),
         bye_response_status=int(os.environ.get("PHONE_BYE_STATUS", "200")),
+        dtmf_response_status=int(os.environ.get("PHONE_DTMF_STATUS", "200")),
+        dtmf_response_delay=float(os.environ.get("PHONE_DTMF_DELAY", "0.0")),
+        dtmf_response_retransmit=int(
+            os.environ.get("PHONE_DTMF_RETRANSMIT", "0")),
+        dtmf_response_retransmit_interval=float(
+            os.environ.get("PHONE_DTMF_RETRANSMIT_INTERVAL", "0.2")),
+        dtmf_reject_after=(int(os.environ["PHONE_DTMF_REJECT_AFTER"])
+                           if os.environ.get("PHONE_DTMF_REJECT_AFTER") else None),
+        dtmf_reject_status=int(os.environ.get("PHONE_DTMF_REJECT_STATUS", "488")),
+        dtmf_drop_info=os.environ.get("PHONE_DTMF_DROP", "0") == "1",
     )
 
 
@@ -78,7 +103,9 @@ async def received(call_no: int | None = None):
 
 @app.post("/scenario")
 async def scenario(request: ScenarioRequest):
-    updates = {k: v for k, v in request.model_dump().items() if v is not None}
+    supplied = request.model_dump(exclude_unset=True)
+    updates = {k: v for k, v in supplied.items()
+               if v is not None or k in NULLABLE_SCENARIO_FIELDS}
     for key, value in updates.items():
         setattr(phone.config, key, value)
     return {"config": phone.config.__dict__}
@@ -88,3 +115,15 @@ async def scenario(request: ScenarioRequest):
 async def reset():
     phone.reset()
     return {"status": "reset"}
+
+
+@app.post("/peer-bye")
+async def peer_bye(request: PeerByeRequest):
+    """Make the mock phone hang up the dialog itself (far-end BYE)."""
+    for call_id, call in phone.calls.items():
+        if call.call_no == request.call_no:
+            if not phone.bye_from_phone(call_id):
+                raise HTTPException(status_code=409,
+                                    detail={"error": "cannot_send_bye"})
+            return {"status": "bye_sent", "call_no": request.call_no}
+    raise HTTPException(status_code=404, detail={"error": "unknown_call"})

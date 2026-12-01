@@ -31,6 +31,16 @@ class PhoneConfig:
     answer_after_cancel: bool = False    # hoop: 200 arrives despite CANCEL
     cancel_response_status: int = 200    # 200 expected; >299 exercises errors
     bye_response_status: int = 200
+    # DTMF INFO behaviour.  delay > 0 makes the console retransmit the same
+    # transaction; reject_after accepts N keys then answers non-2xx; the extra
+    # response copies exercise duplicate/late-response handling.
+    dtmf_response_status: int = 200
+    dtmf_response_delay: float = 0.0
+    dtmf_response_retransmit: int = 0
+    dtmf_response_retransmit_interval: float = 0.2
+    dtmf_reject_after: int | None = None
+    dtmf_reject_status: int = 488
+    dtmf_drop_info: bool = False         # never answer INFO (timeout scenario)
 
 
 @dataclass
@@ -47,6 +57,17 @@ class PhoneCall:
     received: list[dict] = field(default_factory=list)
     tasks: set[asyncio.Task] = field(default_factory=set)
     created_at: float = field(default_factory=time.monotonic)
+    # DTMF: the key recorded per accepted transaction.  A transaction is
+    # identified by branch + CSeq; retransmissions are answered but never
+    # recorded twice (like a real phone).
+    keys: dict[tuple[str | None, int | None], str] = field(default_factory=dict)
+    info_transactions: dict[tuple[str | None, int | None],
+                             tuple[int, int]] = field(default_factory=dict)
+    info_calls: int = 0          # distinct INFO transactions received
+    info_retransmissions: int = 0
+    keys_recorded: list[dict] = field(default_factory=list)
+    last_cseq: int = 0
+    bye_from_peer: bool = False
 
     def record(self, message: sip.SipMessage, direction: str = "in") -> None:
         entry = {
@@ -58,6 +79,8 @@ class PhoneCall:
             "cseq": message.get("CSeq"),
             "via_branch": message.branch,
             "has_to_tag": sip.header_tag(message.get("To")) is not None,
+            "content_type": message.get("Content-Type"),
+            "signal": dtmf_signal(message.body) if message.method == "INFO" else None,
             "wire": message.to_wire(),
         }
         self.received.append(entry)
@@ -70,8 +93,21 @@ class PhoneCall:
             "final_sent": self.final_sent,
             "canceled": self.canceled,
             "ended": self.ended,
+            "bye_from_peer": self.bye_from_peer,
+            "info_calls": self.info_calls,
+            "info_retransmissions": self.info_retransmissions,
+            "keys": "".join(self.keys.values()),
+            "keys_recorded": list(self.keys_recorded),
             "received": list(self.received),
         }
+
+
+def dtmf_signal(body: str) -> str | None:
+    for line in body.replace("\r", "").split("\n"):
+        name, _, value = line.partition("=")
+        if name.strip().lower() == "signal":
+            return value.strip()
+    return None
 
 
 class MockPhone:
@@ -154,6 +190,9 @@ class MockPhone:
             return
         if message.method == "BYE":
             self._on_bye(message, addr, call_id)
+            return
+        if message.method == "INFO":
+            self._on_info(message, addr, call_id)
             return
         self._reply_simple(message, addr, 501)
 
@@ -298,6 +337,107 @@ class MockPhone:
         if self.transport is not None:
             self.transport.sendto(response.to_bytes(), addr)
         log.info("phone: BYE for seat call %s -> %s", call.call_no, status)
+
+    # ------------------------------------------------------------------ DTMF INFO
+    def _on_info(self, message, addr, call_id) -> None:
+        call = self._get(call_id)
+        if call is None:
+            self._reply_simple(message, addr, 481)
+            return
+        call.record(message)
+        key = (message.branch, (message.cseq or (None, None))[0])
+        existing = call.info_transactions.get(key)
+        if existing is not None:
+            # Same branch + CSeq: a retransmission of the same transaction.
+            # Answer it, but never record the key a second time.
+            call.info_retransmissions += 1
+            status, remaining = existing
+            call.info_transactions[key] = (status, max(0, remaining - 1))
+            if self.config.dtmf_drop_info:
+                return
+            delay = self.config.dtmf_response_delay if remaining > 0 else 0.0
+            self._schedule(call, delay,
+                           lambda: self._send_info_response(message, call, status))
+            log.info("phone: INFO retransmission (branch %s CSeq %s) "
+                     "for seat call %s; key not recorded again",
+                     message.branch, message.cseq, call.call_no)
+            return
+
+        call.info_calls += 1
+        cseq = message.cseq[0] if message.cseq else 0
+        call.last_cseq = max(call.last_cseq, cseq)
+        signal = dtmf_signal(message.body)
+        if self.config.dtmf_drop_info:
+            # Record the transaction but never answer: console must time out.
+            call.info_transactions[key] = (0, 0)
+            log.info("phone: INFO key %r on seat call %s dropped (no response)",
+                     signal, call.call_no)
+            return
+        # The phone rejects keys after N accepted ones (when configured).
+        accepted = len(call.keys)
+        if (self.config.dtmf_reject_after is not None
+                and accepted >= self.config.dtmf_reject_after):
+            status = self.config.dtmf_reject_status
+            log.info("phone: rejecting DTMF key %r on seat call %s with %s",
+                     signal, call.call_no, status)
+        else:
+            status = self.config.dtmf_response_status
+            call.keys[key] = signal or ""
+            call.keys_recorded.append({
+                "at": round(time.monotonic() - call.created_at, 4),
+                "signal": signal,
+                "cseq": cseq,
+                "branch": key[0],
+            })
+        copies = self.config.dtmf_response_retransmit
+        call.info_transactions[key] = (status, copies)
+        self._schedule(call, self.config.dtmf_response_delay,
+                       lambda: self._send_info_response(message, call, status,
+                                                        copies=copies))
+        log.info("phone: INFO key %r on seat call %s -> %s (CSeq %s)",
+                 signal, call.call_no, status, cseq)
+
+    async def _send_info_response(self, message, call: PhoneCall, status: int,
+                                  *, copies: int = 0) -> None:
+        self._send_to(sip.make_response(message, status, to_tag=call.to_tag), call)
+        for index in range(copies):
+            async def resend() -> None:
+                self._send_to(
+                    sip.make_response(message, status, to_tag=call.to_tag), call)
+                log.info("phone: extra INFO response %s for seat call %s",
+                         status, call.call_no)
+
+            self._schedule(call,
+                           self.config.dtmf_response_retransmit_interval
+                           * (index + 1),
+                           lambda: resend())
+
+    def bye_from_phone(self, call_id: str) -> bool:
+        """Simulate the far end hanging up (peer BYE) for this dialog."""
+        call = self._get(call_id)
+        if call is None or self.transport is None:
+            return False
+        call.last_cseq += 1
+        from_header = call.invite.get("To")
+        to_header = call.invite.get("From")
+        if from_header is None or to_header is None:
+            return False
+        bye = sip.SipMessage(
+            is_request=True, method="BYE",
+            uri=sip.contact_uri(call.invite.get("Contact")) or "",
+        )
+        bye.add_header("Via", f"SIP/2.0/UDP "
+                              f"{self.contact_host}:{self.port};branch={sip.make_branch()}")
+        bye.add_header("Max-Forwards", "70")
+        bye.add_header("From", from_header)
+        bye.add_header("To", to_header)
+        bye.add_header("Call-ID", call.call_id)
+        bye.add_header("CSeq", f"{call.last_cseq} BYE")
+        bye.add_header("Content-Length", "0")
+        call.bye_from_peer = True
+        self._send_to(bye, call)
+        log.info("phone: peer BYE sent for seat call %s", call.call_no)
+        return True
 
     # ------------------------------------------------------------------ HTTP helpers
     def received_for(self, call_no: int) -> list[dict]:

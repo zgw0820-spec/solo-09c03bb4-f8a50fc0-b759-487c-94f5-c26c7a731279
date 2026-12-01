@@ -16,6 +16,11 @@ services:
       PHONE_SIP_HOST: phone
       PHONE_SIP_PORT: "5060"
       PHONE_HTTP_URL: http://phone:8080
+      # DTMF INFO transaction timers (seconds): RFC 3261 Timer E/F style.
+      # Retransmit the same INFO at T1, doubling up to T2, give up at TIMEOUT.
+      DTMF_T1: "0.5"
+      DTMF_T2: "4.0"
+      DTMF_TIMEOUT: "32.0"
     depends_on:
       phone:
         condition: service_healthy
@@ -41,6 +46,12 @@ services:
       PHONE_ANSWER_AFTER_CANCEL: "0"
       # Delay before the 487 that terminates a CANCELed INVITE.
       PHONE_CANCEL_FINAL_DELAY: "0.5"
+      # DTMF INFO behaviour; scripts/demo.py overrides via POST /scenario.
+      # A non-zero delay > console T1 forces INFO retransmissions.
+      PHONE_DTMF_STATUS: "200"
+      PHONE_DTMF_DELAY: "0.0"
+      PHONE_DTMF_RETRANSMIT: "0"
+      PHONE_DTMF_DROP: "0"
     healthcheck:
       test: ["CMD", "python", "-c",
              "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/health')"]

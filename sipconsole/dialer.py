@@ -14,6 +14,12 @@ Design notes
   final response (487 or, in a race, 200) is still processed.
 * A 200 (or retransmitted 200) to the INVITE is always ACKed.  When the call
   was already hung up, exactly one BYE is started per dialog.
+* DTMF runs as one sequence per call.  Each digit is one INFO transaction
+  (application/dtmf-relay).  The next digit is sent only after the current
+  transaction receives a 2xx.  A non-2xx or transaction timeout stops the
+  sequence; the timed-out digit is "unknown" (delivery unknown) and the call
+  stays up.  Retransmissions reuse the same branch and CSeq; every new INFO
+  and the BYE take the next dialog CSeq.
 """
 
 from __future__ import annotations
@@ -29,6 +35,8 @@ from . import sip
 
 log = logging.getLogger("sipconsole.dialer")
 
+DTMF_CONTENT_TYPE = "application/dtmf-relay"
+
 
 @dataclass
 class DialerConfig:
@@ -39,6 +47,78 @@ class DialerConfig:
     phone_host: str = "127.0.0.1"
     phone_port: int = 5060
     phone_http_url: str = "http://127.0.0.1:8080"
+    # Non-INVITE transaction timers for one DTMF INFO (RFC 3261 Timer E/F).
+    dtmf_t1: float = 0.5
+    dtmf_t2: float = 4.0
+    dtmf_timeout: float = 32.0
+
+
+@dataclass
+class DtmfWaiter:
+    """First final response of the currently in-flight INFO transaction."""
+
+    cseq: int
+    index: int
+    event: asyncio.Event = field(default_factory=asyncio.Event)
+    status: int | None = None
+
+
+@dataclass
+class DtmfSequence:
+    """One submitted DTMF string; digits are sent strictly one after another."""
+
+    sequence_no: int
+    digits: str
+    duration: int = 100
+    state: str = "sending"  # sending -> completed | stopped
+    stop_reason: str | None = None  # timeout | rejected | call_ended
+    entries: list[dict[str, Any]] = field(default_factory=list)
+    started_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
+    task: asyncio.Task | None = field(default=None, repr=False, compare=False)
+    waiter: DtmfWaiter | None = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        for index, digit in enumerate(self.digits):
+            self.entries.append({
+                "index": index,
+                "digit": digit,
+                "state": "pending",
+                "cseq": None,
+                "attempts": 0,
+                "last_status": None,
+                "reason": None,
+            })
+
+    @property
+    def active(self) -> bool:
+        return self.state == "sending"
+
+    def snapshot(self) -> dict[str, Any]:
+        confirmed = [entry for entry in self.entries
+                     if entry["state"] == "confirmed"]
+        pending_index = next(
+            (entry["index"] for entry in self.entries
+             if entry["state"] in ("pending", "sending")),
+            len(self.entries),
+        )
+        return {
+            "sequence_no": self.sequence_no,
+            "digits": self.digits,
+            "duration": self.duration,
+            "state": self.state,
+            "stop_reason": self.stop_reason,
+            "total": len(self.entries),
+            "confirmed_count": len(confirmed),
+            # Plain left-to-right list of confirmed keys for the operator.
+            "confirmed_digits": "".join(entry["digit"] for entry in confirmed),
+            "confirmed_positions": [entry["index"] for entry in confirmed],
+            "next_index": pending_index,
+            "entries": [{k: v for k, v in entry.items() if not k.startswith("_")}
+                        for entry in self.entries],
+            "started_at": self.started_at,
+            "updated_at": self.updated_at,
+        }
 
 
 @dataclass
@@ -62,6 +142,11 @@ class Call:
     bye_branch: str | None = None
     bye_cseq: int | None = None
     dialog_contact: str | None = None
+    dialog_cseq: int = 1
+    dtmf_sequences: dict[int, DtmfSequence] = field(default_factory=dict)
+    next_dtmf_sequence_no: int = 1
+    dtmf_info_count: int = 0
+    dtmf_retransmit_count: int = 0
     invitation: sip.SipMessage | None = None
     final_response: sip.SipMessage | None = None
     created_at: float = field(default_factory=time.time)
@@ -71,6 +156,33 @@ class Call:
     @property
     def ended(self) -> bool:
         return self.state in ("ended", "failed")
+
+    def next_cseq(self) -> int:
+        """Allocate the next in-dialog CSeq (shared by INFO and BYE)."""
+        self.dialog_cseq += 1
+        return self.dialog_cseq
+
+    def active_dtmf(self) -> DtmfSequence | None:
+        for sequence in self.dtmf_sequences.values():
+            if sequence.active:
+                return sequence
+        return None
+
+    def dialog_target(self) -> str:
+        """Request URI for in-dialog requests (the phone's Contact)."""
+        if self.final_response is not None:
+            contact = sip.contact_uri(self.final_response.get("Contact"))
+            if contact:
+                return contact
+        return self.dialog_contact or self.invite_uri
+
+    def dialog_to_header(self) -> str:
+        """To header with the remote tag established by the INVITE 200."""
+        if self.final_response is not None:
+            to = self.final_response.get("To")
+            if to:
+                return to
+        return self.to_header
 
     def event(self, direction: str, summary: str, wire: str | None = None) -> None:
         self.updated_at = time.time()
@@ -84,6 +196,7 @@ class Call:
         self.events.append(entry)
 
     def snapshot(self) -> dict[str, Any]:
+        active = self.active_dtmf()
         return {
             "call_no": self.call_no,
             "number": self.number,
@@ -96,6 +209,14 @@ class Call:
             "cancel_confirmed": self.cancel_confirmed,
             "ack_count": self.ack_count,
             "bye_count": self.bye_count,
+            "dialog_cseq": self.dialog_cseq,
+            "dtmf_info_count": self.dtmf_info_count,
+            "dtmf_retransmit_count": self.dtmf_retransmit_count,
+            "dtmf": {
+                "active_sequence_no": active.sequence_no if active else None,
+                "sequences": [sequence.snapshot()
+                              for sequence in self.dtmf_sequences.values()],
+            },
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "events": list(self.events),
@@ -123,6 +244,10 @@ class Dialer:
         self.transport = transport  # type: ignore[assignment]
 
     async def stop(self) -> None:
+        for call in self.calls.values():
+            for sequence in call.dtmf_sequences.values():
+                if sequence.task is not None and not sequence.task.done():
+                    sequence.task.cancel()
         if self.transport is not None:
             self.transport.close()
             self.transport = None
@@ -246,6 +371,7 @@ class Dialer:
 
         call.hung_up = True
         self._free_seat(call)
+        self._stop_dtmf(call, "call_ended", stop_retransmits=True)
         if call.state == "answered":
             call.state = "bye_pending"
             self._send_bye(call)
@@ -258,6 +384,229 @@ class Dialer:
             call.state = "hangup_pending"
             call.event("state", "hangup_pending (awaiting provisional/final)")
         return call
+
+    # ------------------------------------------------------------------ DTMF
+    async def submit_dtmf(self, call_no: int, digits: str,
+                          duration: int = 100) -> DtmfSequence:
+        """Start one DTMF string on an answered call; returns immediately."""
+        call = self.calls.get(call_no)
+        if call is None:
+            raise UnknownCall(call_no)
+        if call.ended:
+            raise DtmfUnavailable("call_not_active", "the call has ended")
+        if call.hung_up:
+            raise DtmfUnavailable("call_not_active",
+                                  "the call is hung up")
+        if call.state != "answered" or not call.final_received:
+            raise DtmfUnavailable("call_not_answered",
+                                  f"call state is {call.state!r}")
+        if call.active_dtmf() is not None:
+            raise DtmfSequenceBusy(call.active_dtmf().sequence_no)
+        if not digits:
+            raise DtmfInvalidDigits("empty sequence")
+
+        sequence = DtmfSequence(
+            sequence_no=call.next_dtmf_sequence_no,
+            digits=digits,
+            duration=duration,
+        )
+        call.next_dtmf_sequence_no += 1
+        call.dtmf_sequences[sequence.sequence_no] = sequence
+        sequence.task = asyncio.get_running_loop().create_task(
+            self._run_dtmf(call, sequence))
+        sequence.task.add_done_callback(
+            lambda task: _consume_task_error(task, call.call_no))
+        call.event("state", f"dtmf sequence #{sequence.sequence_no} submitted: "
+                            f"{digits!r} ({len(digits)} keys)")
+        log.info("call %s DTMF #%s submitted %r", call_no,
+                 sequence.sequence_no, digits)
+        return sequence
+
+    def _stop_dtmf(self, call: Call, reason: str,
+                   *, stop_retransmits: bool = True) -> None:
+        """Stop the active sequence and wake its runner so it exits promptly."""
+        sequence = call.active_dtmf()
+        if sequence is None:
+            return
+        sequence.state = "stopped"
+        sequence.stop_reason = reason
+        sequence.updated_at = time.time()
+        for entry in sequence.entries:
+            if entry["state"] == "sending":
+                # Hangup/peer BYE raced the in-flight INFO: we cannot know
+                # whether the key was delivered.
+                entry.update(state="unknown", reason=reason)
+            elif entry["state"] == "pending":
+                entry["state"] = "cancelled"
+        if stop_retransmits:
+            sequence.waiter = None
+        if sequence.task is not None and not sequence.task.done():
+            sequence.task.cancel()
+            call.event("state", f"dtmf sequence #{sequence.sequence_no} "
+                                f"stopped ({reason})")
+            log.info("call %s DTMF #%s stopped (%s)", call.call_no,
+                     sequence.sequence_no, reason)
+
+    async def _run_dtmf(self, call: Call, sequence: DtmfSequence) -> None:
+        try:
+            for index, digit in enumerate(sequence.digits):
+                entry = sequence.entries[index]
+                if call.hung_up or call.ended:
+                    raise _DtmfAborted("call_ended")
+                if sequence.state != "sending":
+                    return
+                entry["state"] = "sending"
+                entry["attempts"] = 1
+                sequence.updated_at = time.time()
+                self._send_dtmf_info(call, sequence, index)
+                status = await self._await_dtmf_response(call, sequence,
+                                                         index)
+                if sequence.state != "sending":
+                    # Stopped while waiting (hangup / peer BYE / cancel).
+                    if entry["state"] == "sending":
+                        entry.update(state="unknown", reason=sequence.stop_reason)
+                    return
+                if status is None:
+                    entry.update(state="unknown", reason="timeout")
+                    self._finish_dtmf(
+                        call, sequence, "stopped", "timeout",
+                        f"digit #{index} {digit!r} timed out "
+                        f"(delivery unknown)")
+                    return
+                entry["last_status"] = status
+                if 200 <= status < 300:
+                    entry.update(state="confirmed", reason=None)
+                    sequence.updated_at = time.time()
+                    log.info("call %s DTMF #%s digit #%s %r confirmed (%s)",
+                             call.call_no, sequence.sequence_no, index,
+                             digit, status)
+                else:
+                    # Non-2xx final answer: stop sending; later keys are unsent.
+                    entry.update(state="rejected", reason=f"status_{status}")
+                    self._finish_dtmf(
+                        call, sequence, "stopped", "rejected",
+                        f"digit #{index} {digit!r} rejected with {status}")
+                    return
+            self._finish_dtmf(call, sequence, "completed", None,
+                              f"dtmf sequence #{sequence.sequence_no} completed")
+        except asyncio.CancelledError:
+            raise
+        except _DtmfAborted:
+            self._finish_dtmf(call, sequence, "stopped", "call_ended",
+                              "call ended before all keys were sent")
+        except Exception:  # noqa: BLE001 - keep the task from dying silently
+            log.exception("call %s DTMF sequence #%s failed", call.call_no,
+                          sequence.sequence_no)
+            self._finish_dtmf(call, sequence, "stopped", "error",
+                              "internal error while sending DTMF")
+        finally:
+            sequence.waiter = None
+
+    async def _await_dtmf_response(self, call: Call, sequence: DtmfSequence,
+                                   index: int) -> int | None:
+        """Wait for the first final response, retransmitting the same INFO.
+
+        Returns the final status, or ``None`` when the transaction timed out.
+        Retransmissions reuse the identical branch and CSeq, so a phone that
+        accepts the first copy ignores the retransmissions (records the key once).
+        """
+        entry = sequence.entries[index]
+        waiter = DtmfWaiter(cseq=call.dialog_cseq, index=index)
+        sequence.waiter = waiter
+        deadline = asyncio.get_running_loop().time() + self.config.dtmf_timeout
+        interval = self.config.dtmf_t1
+        retransmissions = 0
+        while True:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                entry["attempts"] = 1 + retransmissions
+                return waiter.status if waiter.event.is_set() else None
+            try:
+                # wait_for returns early when the final response arrives.
+                await asyncio.wait_for(waiter.event.wait(),
+                                       timeout=min(interval, remaining))
+                break
+            except asyncio.TimeoutError:
+                if waiter.event.is_set():
+                    break
+                if call.hung_up or call.ended:
+                    raise _DtmfAborted("call_ended")
+                if sequence.state != "sending":
+                    return waiter.status
+                interval = min(self.config.dtmf_t2, interval * 2)
+                retransmissions += 1
+                entry["attempts"] = 1 + retransmissions
+                call.dtmf_retransmit_count += 1
+                self._send_dtmf_info(call, sequence, index, retransmit=True)
+        entry["attempts"] = 1 + retransmissions
+        return waiter.status
+
+    def _send_dtmf_info(self, call: Call, sequence: DtmfSequence, index: int,
+                        *, retransmit: bool = False) -> None:
+        """Send (or retransmit) the INFO for digit ``index``.
+
+        A new digit takes a fresh branch and the next dialog CSeq.  A retransmission
+        reuses the exact branch and CSeq of the original transaction.
+        """
+        entry = sequence.entries[index]
+        if entry["index"] != index:  # pragma: no cover - defensive
+            raise AssertionError
+        if not retransmit or entry["cseq"] is None:
+            branch = sip.make_branch()
+            cseq_num = call.next_cseq()
+            entry["cseq"] = cseq_num
+            entry["_branch"] = branch
+        else:
+            branch = entry["_branch"]
+            cseq_num = entry["cseq"]
+            assert branch is not None and cseq_num is not None
+        body = f"Signal={entry['digit']}\r\nDuration={sequence.duration}\r\n"
+        info = sip.SipMessage(is_request=True, method="INFO",
+                              uri=call.dialog_target(), body=body)
+        info.add_header("Via",
+                        f"SIP/2.0/UDP {self._advertise_sip()};branch={branch};rport")
+        info.add_header("Max-Forwards", "70")
+        info.add_header("From", call.from_header)
+        info.add_header("To", call.dialog_to_header())
+        info.add_header("Call-ID", call.call_id)
+        info.add_header("CSeq", f"{cseq_num} INFO")
+        info.add_header("Contact", f"<sip:console@{self._advertise_sip()}>")
+        info.add_header("X-Seat-Call", str(call.call_no))
+        info.add_header("User-Agent", "sipconsole/1.0")
+        info.add_header("Content-Type", DTMF_CONTENT_TYPE)
+        info.add_header("Content-Length", str(len(body.encode("utf-8"))))
+        call.dtmf_info_count += 1
+        self._send(info, call=call)
+        log.info("call %s DTMF #%s digit #%s %r INFO CSeq %s%s",
+                 call.call_no, sequence.sequence_no, index, entry["digit"],
+                 cseq_num, " (retransmission)" if retransmit else "")
+
+    def _finish_dtmf(self, call: Call, sequence: DtmfSequence, state: str,
+                     reason: str | None, summary: str) -> None:
+        if sequence.state != "sending":
+            return  # already stopped by hangup / BYE
+        sequence.state = state
+        sequence.stop_reason = reason
+        sequence.updated_at = time.time()
+        sequence.waiter = None
+        for entry in sequence.entries:
+            if entry["state"] in ("pending", "sending"):
+                entry["state"] = "unsent" if reason in ("timeout", "rejected") \
+                    else "cancelled"
+        call.event("state", summary)
+        log.info("call %s DTMF #%s %s (%s)", call.call_no,
+                 sequence.sequence_no, state, reason or "ok")
+
+    def dtmf_status(self, call_no: int) -> tuple[Call, DtmfSequence | None]:
+        call = self.calls.get(call_no)
+        if call is None:
+            raise UnknownCall(call_no)
+        if not call.dtmf_sequences:
+            return call, None
+        active = call.active_dtmf()
+        if active is not None:
+            return call, active
+        return call, list(call.dtmf_sequences.values())[-1]
 
     # ------------------------------------------------------------------ CANCEL / ACK / BYE builders
     def _send_cancel(self, call: Call) -> None:
@@ -317,10 +666,9 @@ class Dialer:
         response = call.final_response
         if response is None:
             raise RuntimeError("BYE requires the INVITE final response")
-        target = sip.contact_uri(response.get("Contact")) \
-            or sip.contact_uri(response.get("To")) \
-            or call.dialog_contact or call.invite_uri
-        cseq_num = call.invite_cseq + 1
+        target = call.dialog_target()
+        # INFO and BYE share one incrementing in-dialog CSeq.
+        cseq_num = call.next_cseq()
         branch = sip.make_branch()
         bye = sip.SipMessage(is_request=True, method="BYE", uri=target)
         bye.add_header(
@@ -329,7 +677,7 @@ class Dialer:
         )
         bye.add_header("Max-Forwards", "70")
         bye.add_header("From", response.get("From") or call.from_header)
-        bye.add_header("To", response.get("To") or call.to_header)
+        bye.add_header("To", call.dialog_to_header())
         bye.add_header("Call-ID", call.call_id)
         bye.add_header("CSeq", f"{cseq_num} BYE")
         bye.add_header("X-Seat-Call", str(call.call_no))
@@ -368,6 +716,7 @@ class Dialer:
             self._send(response, addr=addr, call=call)
             call.state = "ended"
             self._free_seat(call)
+            self._stop_dtmf(call, "call_ended", stop_retransmits=True)
             return
         if message.method == "CANCEL" and call is not None:
             response = sip.make_response(message, 200)
@@ -405,12 +754,50 @@ class Dialer:
             if message.status_code is not None and 200 <= message.status_code < 300:
                 call.state = "ended"
                 self._free_seat(call)
+                self._stop_dtmf(call, "call_ended", stop_retransmits=True)
                 log.info("call %s dialog ended (BYE 200)", call.call_no)
             else:
                 log.warning("call %s BYE failed with %s", call.call_no,
                             message.status_code)
+        elif method == "INFO":
+            self._on_dtmf_response(call, message)
         else:
             call.event("in", message.first_line(), message.to_wire())
+
+    def _on_dtmf_response(self, call: Call, message: sip.SipMessage) -> None:
+        """Route an INFO response to the in-flight transaction.
+
+        Only the first final response for the exact in-flight CSeq can advance
+        the sequence.  Duplicate/late responses, provisional responses and
+        responses for an already completed CSeq are recorded but ignored.
+        """
+        cseq = message.cseq
+        status = message.status_code
+        sequence = call.active_dtmf()
+        if cseq is not None and status is not None and status >= 200:
+            call.event("in", message.first_line(), message.to_wire() + "\n"
+                       f"(INFO response to CSeq {cseq[0]})")
+        if sequence is None or sequence.waiter is None or cseq is None:
+            if cseq is not None and status is not None and status >= 200:
+                call.event("dtmf", f"ignored late INFO response "
+                                  f"{status} for CSeq {cseq[0]} "
+                                  f"(no transaction waiting)")
+            return
+        waiter = sequence.waiter
+        if cseq[0] != waiter.cseq:
+            if status is not None and status >= 200:
+                call.event("dtmf", f"ignored INFO response {status} for "
+                                  f"CSeq {cseq[0]} (in-flight is {waiter.cseq})")
+            return
+        if status is None or status < 200:
+            return  # provisional response: keep waiting
+        if waiter.event.is_set():
+            call.event("dtmf", f"ignored duplicate INFO response {status} "
+                              f"for CSeq {cseq[0]}")
+            return
+        waiter.status = status
+        waiter.event.set()
+        log.info("call %s INFO CSeq %s -> %s", call.call_no, cseq[0], status)
 
     def _on_invite_response(self, call: Call, message: sip.SipMessage) -> None:
         call.event("in", message.first_line(), message.to_wire())
@@ -492,3 +879,32 @@ class CallAlreadyEnded(Exception):
     def __init__(self, call_no: int) -> None:
         self.call_no = call_no
         super().__init__(f"call {call_no} already ended")
+
+
+class DtmfUnavailable(Exception):
+    def __init__(self, code: str, message: str) -> None:
+        self.code = code
+        self.message = message
+        super().__init__(message)
+
+
+class DtmfSequenceBusy(Exception):
+    def __init__(self, sequence_no: int) -> None:
+        self.sequence_no = sequence_no
+        super().__init__(f"DTMF sequence {sequence_no} is still sending")
+
+
+class DtmfInvalidDigits(Exception):
+    pass
+
+
+class _DtmfAborted(Exception):
+    pass
+
+
+def _consume_task_error(task: asyncio.Task, call_no: int) -> None:
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:  # pragma: no cover - defensive, run() handles errors
+        log.error("DTMF task for call %s crashed", call_no, exc_info=exc)

@@ -13,6 +13,9 @@ from .dialer import (
     CallAlreadyEnded,
     Dialer,
     DialerConfig,
+    DtmfInvalidDigits,
+    DtmfSequenceBusy,
+    DtmfUnavailable,
     SeatBusy,
     UnknownCall,
 )
@@ -28,11 +31,20 @@ def config_from_env() -> DialerConfig:
         phone_host=os.environ.get("PHONE_SIP_HOST", "phone"),
         phone_port=int(os.environ.get("PHONE_SIP_PORT", "5060")),
         phone_http_url=os.environ.get("PHONE_HTTP_URL", "http://phone:8080"),
+        dtmf_t1=float(os.environ.get("DTMF_T1", "0.5")),
+        dtmf_t2=float(os.environ.get("DTMF_T2", "4.0")),
+        dtmf_timeout=float(os.environ.get("DTMF_TIMEOUT", "32.0")),
     )
 
 
 class DialRequest(BaseModel):
     number: str = Field(min_length=1, max_length=64, pattern=r"^[0-9*#+;,]+$")
+
+
+class DtmfRequest(BaseModel):
+    # One string of keys per call: 0-9, * and #.
+    digits: str = Field(min_length=1, max_length=64, pattern=r"^[0-9*#]+$")
+    duration: int = Field(default=100, ge=1, le=6000)
 
 
 def _snapshot(call) -> dict:
@@ -95,6 +107,55 @@ def create_app(dialer: Dialer | None = None) -> FastAPI:
     async def list_calls():
         return {"current_call_no": dialer.current_call_no,
                 "calls": [_snapshot(c) for c in dialer.calls.values()]}
+
+    @app.post("/calls/{call_no}/dtmf", status_code=202)
+    async def submit_dtmf(call_no: int, request: DtmfRequest):
+        """Submit one whole key string; returns the sequence number immediately."""
+        try:
+            sequence = await dialer.submit_dtmf(
+                call_no, request.digits, request.duration)
+        except UnknownCall:
+            raise HTTPException(status_code=404,
+                                detail={"error": "unknown_call"})
+        except DtmfUnavailable as exc:
+            raise HTTPException(status_code=409,
+                                detail={"error": exc.code,
+                                        "message": exc.message})
+        except DtmfSequenceBusy as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={"error": "dtmf_sequence_in_progress",
+                        "sequence_no": exc.sequence_no})
+        except DtmfInvalidDigits:
+            raise HTTPException(status_code=422,
+                                detail={"error": "empty_dtmf_sequence"})
+        return {"call_no": call_no, **sequence.snapshot()}
+
+    @app.get("/calls/{call_no}/dtmf")
+    async def get_dtmf(call_no: int):
+        """Progress of the active sequence, or the latest one if none is active."""
+        try:
+            call, sequence = dialer.dtmf_status(call_no)
+        except UnknownCall:
+            raise HTTPException(status_code=404,
+                                detail={"error": "unknown_call"})
+        if sequence is None:
+            return {"call_no": call_no, "sequence": None,
+                    "state": call.state}
+        return {"call_no": call_no, "state": call.state,
+                "sequence": sequence.snapshot()}
+
+    @app.get("/calls/{call_no}/dtmf/sequences")
+    async def list_dtmf(call_no: int):
+        call = dialer.get_call(call_no)
+        if call is None:
+            raise HTTPException(status_code=404,
+                                detail={"error": "unknown_call"})
+        active = call.active_dtmf()
+        return {"call_no": call_no, "state": call.state,
+                "active_sequence_no": active.sequence_no if active else None,
+                "sequences": [sequence.snapshot() for sequence
+                              in call.dtmf_sequences.values()]}
 
     @app.get("/calls/{call_no}")
     async def get_call(call_no: int):
